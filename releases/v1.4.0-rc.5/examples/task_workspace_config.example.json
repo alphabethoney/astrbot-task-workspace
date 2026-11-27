@@ -1,0 +1,41 @@
+{
+  "enabled": true,
+  "allowed_sessions": [
+    "example:FriendMessage:example-admin"
+  ],
+  "group_reply_requires_direct_address": true,
+  "default_permission": "read-only",
+  "require_native_guard": true,
+  "require_legacy_handoff": false,
+  "cid_policy": {
+    "access": {
+      "super_admins": [
+        {
+          "kind": "user",
+          "platform": "example",
+          "bot": "example-bot",
+          "user_id": "example-admin"
+        }
+      ],
+      "workspace_owners": [],
+      "admissions": [
+        {
+          "target": {
+            "kind": "user",
+            "platform": "example",
+            "bot": "example-bot",
+            "user_id": "example-admin"
+          },
+          "enabled": true
+        }
+      ],
+      "dashboard_identities": {}
+    },
+    "auxiliary_tools": {
+      "consult": [],
+      "group_consult": [],
+      "windows_remote": [],
+      "linux_local": []
+    }
+  }
+}

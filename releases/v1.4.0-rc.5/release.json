@@ -1,0 +1,23 @@
+{
+  "version": "v1.4.0-rc.5",
+  "baseline_version": "v1.4.0-rc.4",
+  "schema": 7,
+  "baseline_schema": 7,
+  "directory": "v1.4.0-rc.5",
+  "distribution": "matched-core-and-owned-plugins-upgrade",
+  "astrbot_version": "4.27.5",
+  "bundled_plugins": [
+    "astrbot_plugin_task_workspace",
+    "astrbot_plugin_bridge_server",
+    "astrbot_plugin_agent_progress"
+  ],
+  "excluded_integrations": [
+    "LivingMemory",
+    "Math Render",
+    "DeepSeek Search",
+    "Cost Control",
+    "Self Learning",
+    "Character Distiller"
+  ],
+  "bundled_runner": "matched snapshot from c238222:legacy/agent-bridge-runner"
+}

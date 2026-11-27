@@ -1,0 +1,23 @@
+{
+  "super_admins": [
+    {"kind": "user", "platform": "example", "bot": "example-bot", "user_id": "example-governor"}
+  ],
+  "workspace_owners": [
+    {"kind": "user", "platform": "example", "bot": "example-bot", "user_id": "example-owner"}
+  ],
+  "admissions": [
+    {"target": {"kind": "user", "platform": "example", "bot": "example-bot", "user_id": "example-governor"}, "enabled": true},
+    {"target": {"kind": "user", "platform": "example", "bot": "example-bot", "user_id": "example-owner"}, "enabled": true},
+    {"target": {"kind": "group", "platform": "example", "bot": "example-bot", "group_id": "example-group"}, "enabled": true}
+  ],
+  "dashboard_identities": {
+    "example-dashboard-governor": {
+      "platform": "example", "bot": "example-bot", "user_id": "example-governor",
+      "umo": "example:FriendMessage:example-governor", "group_id": ""
+    }
+  },
+  "quota_ceilings": {"max_windows": 10, "max_requests": 500, "max_concurrent": 4, "max_cost_micros": 1000000},
+  "global_quotas": {"max_windows": 100, "max_requests": 10000},
+  "user_quotas": {"max_windows": 5, "max_requests": 100, "max_concurrent": 2},
+  "group_quotas": {"max_windows": 30, "max_requests": 1000}
+}

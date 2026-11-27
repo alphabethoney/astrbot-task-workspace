@@ -1,0 +1,336 @@
+--- a/astrbot_plugin_agent_progress/_conf_schema.json
++++ b/astrbot_plugin_agent_progress/_conf_schema.json
+@@ -11,8 +11,13 @@
+   },
+   "interval": {
+     "type": "int",
+-    "description": "两条播报之间至少间隔多少秒",
++    "description": "阶段切换和定时进度共用的最小发送间隔（秒）",
+     "default": 30
++  },
++  "max_progress_reports": {
++    "type": "int",
++    "description": "每个请求最多发送多少条普通进度（阶段和定时共用）；0 关闭普通进度，异常与卡住单独去重",
++    "default": 3
+   },
+   "show_result": {
+     "type": "bool",
+--- a/astrbot_plugin_agent_progress/main.py
++++ b/astrbot_plugin_agent_progress/main.py
+@@ -29,8 +29,9 @@
+ 
+ # 兜底默认值，配置里填了则以配置为准
+ DEFAULT_SESSION = ""                 # 形如 "平台名:消息类型:会话号"，留空表示不限制会话
+-DEFAULT_START_AFTER = 30             # 旧的时间刷：任务跑过这么多秒才开始播报
+-DEFAULT_INTERVAL = 30                # 旧的时间刷：两条播报之间至少间隔这么多秒
++DEFAULT_START_AFTER = 30             # 普通进度在任务超过此时长后才开始
++DEFAULT_INTERVAL = 30                # 所有普通进度共享的最小发送间隔
++DEFAULT_MAX_PROGRESS_REPORTS = 3     # 每个请求最多三条普通进度，异常另行去重
+ DEFAULT_SHOW_RESULT = True           # 是否在收尾时补一条汇总
+ DEFAULT_QUIET_MODE = False           # 安静模式：只报异常、卡住、结束，不报阶段切换
+ DEFAULT_PHASE_MIN_INTERVAL = 5       # 阶段切换判定阈值：距上次播报切换不足这么多秒则不重复报
+@@ -65,6 +66,7 @@
+     "astrbot_execute_shell": "command",
+     "astrbot_execute_python": "command",
+     "astrbot_execute_ipython": "command",
++    "astrbot_shell_session": "command",
+     # 文件读写
+     "astrbot_file_read_tool": "file",
+     "astrbot_file_write_tool": "file",
+@@ -73,6 +75,11 @@
+     # 联网请求
+     "web_search_tavily": "network",
+     "tavily_extract_web_page": "network",
++    "deepseek_web_search": "network",
++    "zhihu_public_query": "network",
++    "render_latex_formula": "render",
++    "render_math_solution_card": "render",
++    "plot_function": "render",
+ }
+ DEFAULT_CATEGORY = "other"
+ # 类别 key -> 中文展示名
+@@ -80,6 +87,7 @@
+     "command": "执行命令",
+     "file": "文件读写",
+     "network": "联网请求",
++    "render": "渲染绘图",
+     "other": "其它",
+ }
+ # 兜底工具名翻译，看着顺眼些（只看具体工具名时用）
+@@ -87,6 +95,12 @@
+     "astrbot_execute_shell": "执行命令",
+     "astrbot_execute_python": "跑代码",
+     "astrbot_execute_ipython": "跑代码",
++    "astrbot_shell_session": "等待命令结果",
++    "deepseek_web_search": "联网搜索",
++    "zhihu_public_query": "知乎公开查询",
++    "render_latex_formula": "公式渲染",
++    "render_math_solution_card": "解答图卡",
++    "plot_function": "函数绘图",
+     "astrbot_file_read_tool": "读文件",
+     "astrbot_file_write_tool": "写文件",
+     "astrbot_file_edit_tool": "改文件",
+@@ -191,9 +205,9 @@
+     low = text.strip().lower()
+     if not low:
+         return False
+-    if low.startswith("error"):
+-        return True
+-    return any(marker in low for marker in ERROR_MARKERS)
++    # Search results and file contents may quote errors. Only a result whose
++    # own leading line declares an error is a failure notification.
++    return low.startswith(("error:", "error：", "traceback (most recent call last)"))
+ 
+ 
+ def _answer_raw(fields: dict) -> str:
+@@ -293,6 +307,13 @@
+             return max(5, int(self._get("interval", DEFAULT_INTERVAL)))
+         except Exception:
+             return DEFAULT_INTERVAL
++
++    @property
++    def max_progress_reports(self):
++        try:
++            return max(0, int(self._get("max_progress_reports", DEFAULT_MAX_PROGRESS_REPORTS)))
++        except (ValueError, TypeError):
++            return DEFAULT_MAX_PROGRESS_REPORTS
+ 
+     @property
+     def show_result(self):
+@@ -529,7 +550,22 @@
+             "last_seen": now,
+             "stuck_reported": False,
+             "error_reported": False,
++            "progress_reports": 0,
+         }
++
++    def _progress_due(self, st, now):
++        return (
++            now - st["start"] >= self.start_after
++            and st["progress_reports"] < self.max_progress_reports
++            and (not st["notified"]
++                 or now - st["last_sent"] >= max(self.interval, self.phase_min_interval))
++        )
++
++    @staticmethod
++    def _mark_progress(st, now):
++        st["last_sent"] = now
++        st["progress_reports"] += 1
++        st["notified"] = True
+ 
+     # ---------------- 阶段切换 / 可选时间刷 ----------------
+     async def _report_tool(self, st: dict, entry: dict, umo: str, now: float):
+@@ -550,12 +586,12 @@
+         if category == st["last_category"]:
+             return False
+         prev = st["last_category"]
++        if not self._progress_due(st, now):
++            return False
++        # Track the last reported category, not a transient suppressed switch.
+         st["last_category"] = category
+-        # 阈值：距上次播报切换太近就不重复报，抑制类别来回横跳
+-        if now - st["last_phase_at"] < self.phase_min_interval:
+-            return False
+         st["last_phase_at"] = now
+-        st["notified"] = True
++        self._mark_progress(st, now)
+         elapsed = now - st["start"]
+         if not prev:
+             text = (
+@@ -574,13 +610,10 @@
+         """旧的按时间间隔刷进度，只有开关打开时才走这里。"""
+         if not self.enable_interval_report:
+             return
++        if self.quiet_mode or not self._progress_due(st, now):
++            return
+         elapsed = now - st["start"]
+-        if elapsed < self.start_after:
+-            return
+-        if now - st["last_sent"] < self.interval:
+-            return
+-        st["last_sent"] = now
+-        st["notified"] = True
++        self._mark_progress(st, now)
+         await self._say(
+             umo,
+             f"进度：已执行 {st['steps']} 步，当前在做「{st['last_tool']}」，"
+@@ -597,6 +630,7 @@
+         if st.get('error_reported'):
+             return
+         st['error_reported'] = True
++        st['last_sent'] = now
+         runtime = getattr(getattr(self.context, '_task_workspace_service', None), 'cid_runtime', None)
+         if runtime:
+             from astrbot.core.cid_runtime import claim_error_notice
+@@ -605,7 +639,7 @@
+         st["notified"] = True
+         await self._say(
+             st["umo"],
+-            '异常：工具执行失败，请稍后重试。',
++            '异常：本次工具调用失败，任务尚未结束，请等待最终回复。',
+             st.get("window_label", ""), st.get("delivery_snapshot"),
+         )
+ 
+--- a/astrbot_plugin_agent_progress/metadata.yaml
++++ b/astrbot_plugin_agent_progress/metadata.yaml
+@@ -1,7 +1,7 @@
+ name: astrbot_plugin_agent_progress
+ display_name: agent进度播报
+ desc: 订阅 AstrBot 内部 trace 事件，把 agent 干活的关键节点发到聊天，不经过大模型，零 token 成本
+-version: v1.2.0
++version: v1.2.1
+ author: alphabethoney
+ repo: ""
+ support_platforms:
+--- a/astrbot_plugin_task_workspace/cid_runtime.py
++++ b/astrbot_plugin_task_workspace/cid_runtime.py
+@@ -163,7 +163,7 @@
+             key = self.event_key(event)
+             if key and await self.repo.query("SELECT 1 FROM event_receipts WHERE event_key=?", (key,)):
+                 raise PolicyError("平台重复投递，本次操作已接收")
+-            state = await self.entries.require_attached(identity)
++            state = await self.entries.for_request(event, identity)
+             cid = state["cid"]
+             profile = await self.repo.get(cid)
+             await self.access.check_profile(profile, identity)
+--- a/astrbot_plugin_task_workspace/entries.py
++++ b/astrbot_plugin_task_workspace/entries.py
+@@ -14,6 +14,7 @@
+     def __init__(self, runtime):
+         self.runtime, self.repo = runtime, runtime.repo
+         self.locks = {}
++        self.generations = {}
+ 
+     def lock(self, identity):
+         return self.locks.setdefault(identity.key, asyncio.Lock())
+@@ -68,6 +69,42 @@
+         if state["state"] != "attached" or not state["cid"]:
+             raise PolicyError(STANDBY)
+         return state
++
++    async def for_request(self, event, identity):
++        """Attach addressed group requests without sharing another member's CID.
++
++        Called with the runtime prepare lock held, in the same order as /exit.
++        Help and other local controls never pass through this method.
++        """
++        async with self.lock(identity):
++            state = await self.get(identity)
++            generation = event.get_extra("_cid_ingress_generation")
++            if generation is not None and generation != self.generations.get(identity.key, 0):
++                raise StateConflict("入口已退出，请重新发送消息")
++            expected_epoch = event.get_extra("_cid_delivery_epoch")
++            if expected_epoch is not None and state["delivery_epoch"] != expected_epoch:
++                raise StateConflict("入口已退出，请重新发送消息")
++            if state["state"] == "attached" and state["cid"]:
++                return state
++            if not identity.group_id:
++                raise PolicyError(STANDBY)
++            from astrbot.core.message.components import At, Reply
++            addressed = any(
++                (isinstance(item, At) and str(item.qq) == str(event.get_self_id()))
++                or (isinstance(item, Reply) and str(item.sender_id) == str(event.get_self_id()))
++                for item in event.get_messages()
++            )
++            if not addressed or not (event.get_message_str() or "").strip():
++                raise PolicyError("群内请 @机器人或回复机器人消息后发送咨询内容")
++            await self.runtime.access.require(identity, "consult")
++            rows = await self.repo.query("SELECT cid FROM entry_resume WHERE entry_key=?", (identity.key,))
++            profile = await self.repo.get(rows[0]["cid"]) if rows else None
++            if (profile and profile.identity == asdict(identity)
++                    and profile.mode == "consult" and profile.status == "active"):
++                await self.runtime.management.select(profile, event)
++            else:
++                await self.runtime.management.create(event)
++            return await self.require_attached(identity)
+ 
+     async def selected(self, event):
+         return (await self.require_attached(Identity.event(event)))["cid"]
+@@ -93,11 +130,16 @@
+             # Commit authority before touching any best-effort legacy selection cache.
+             await self.repo.query("UPDATE entry_states SET state='standby',cid='',revision=revision+1,delivery_epoch=delivery_epoch+1 WHERE entry_key=? AND state!='standby'", (identity.key,))
+         event.set_extra("_cid_local_response", True)
+-        return "已退出。未进入会话，仅支持帮助与权限查询。退出不会取消任务。\n" + canonical(await self.panel(identity))
++        guidance = ("下次 @机器人或回复机器人消息即可继续咨询。" if identity.group_id
++                    else "未进入会话，仅支持帮助与权限查询。")
++        return "已退出。" + guidance + "退出不会取消任务。\n" + canonical(await self.panel(identity))
+ 
+     async def stop_replies(self, event):
+         """Silent emergency exit: commit delivery authority before cancellation."""
+         identity = Identity.event(event)
++        # Invalidate events received before this exit even if the entry was
++        # already standby and has not created a durable request binding yet.
++        self.generations[identity.key] = self.generations.get(identity.key, 0) + 1
+         async with self.runtime._prepare_locks.setdefault(identity.key, asyncio.Lock()), self.lock(identity):
+             await self.get(identity)
+             def commit(conn):
+@@ -153,6 +195,9 @@
+                     enter="/chat；/session new consult；/session switch <CID>")
+         if state["state"] == "attached":
+             result["execution_states"] = statuses
++        elif identity.group_id:
++            result["message"] = "@机器人或回复机器人消息即可咨询，无需先发送 /chat"
++            result["enter"] = "@机器人或回复机器人消息；/chat 可手动恢复咨询"
+         return result
+ 
+     @staticmethod
+@@ -196,6 +241,7 @@
+ 
+     async def ingress(self, event):
+         identity = Identity.event(event)
++        event.set_extra("_cid_ingress_generation", self.generations.get(identity.key, 0))
+         text = (event.get_message_str() or "").strip()
+         local = self.local_action(text)
+         words = text.lstrip("/").split()
+@@ -217,7 +263,7 @@
+             event.set_extra("task_workspace_memory_isolated", True)
+             await self.runtime.admit_management(event)
+             return
+-        if state["state"] != "attached":
++        if state["state"] != "attached" and not identity.group_id:
+             event.set_extra("_cid_local_response", True)
+             raise PolicyError(STANDBY)
+         # Only reviewed command handlers may run with an application identity.
+--- a/astrbot_plugin_task_workspace/help_guidance.py
++++ b/astrbot_plugin_task_workspace/help_guidance.py
+@@ -97,21 +97,22 @@
+     overview = (
+         "群聊咨询帮助\n"
+         "每条消息须 @机器人或回复机器人消息；普通群消息保持静默。\n"
+-        "/chat：进入或恢复本人咨询；/chat new <标题>：新建咨询\n"
++        "直接 @机器人或回复机器人即可咨询，自动创建或恢复本人会话。\n"
++        "/chat 可手动恢复；/chat new <标题>：新建咨询\n"
+         "/chat list、/chat switch <CID>、/chat info：查看与切换本人咨询\n"
+         "/exit：静默停止本人入口回复，无需 @；保留历史\n"
+-        "/chat exit 或 /session exit：退出，保留历史；普通消息不自动进入\n"
++        "/chat exit 或 /session exit：退出，保留历史；下次直接寻址即可继续\n"
+         "/access me：查看本人身份与允许能力\n"
+         "/help chat、/help session、/help search、/help zhihu、/help render：分项帮助\n"
+         "群内仅咨询，成员历史与记忆隔离；不能执行 Shell、Python、文件操作或工作任务。"
+     )
+     topics = {
+-        'chat': "咨询管理\n/chat new <标题>、/chat list、/chat switch <CID>、/chat info [CID]\n/chat rename <CID> <标题>；/chat archive <CID>；/chat restore <CID>\n/chat delete <CID> 预览；/chat delete <CID> --confirm 确认删除。删除当前后为待进入。\n/chat usage [CID] 查看用量；/chat exit 退出。",
++        'chat': "咨询管理\n/chat new <标题>、/chat list、/chat switch <CID>、/chat info [CID]\n/chat rename <CID> <标题>；/chat archive <CID>；/chat restore <CID>\n/chat delete <CID> 预览；/chat delete <CID> --confirm 确认删除。删除当前后，下次直接寻址会新建本人咨询。\n/chat usage [CID] 查看用量；/chat exit 退出。",
+         'session': "会话管理\n/session new consult <标题>、/session list consult、/session switch <CID>\n/session info [CID]、/session usage [CID]；/session exit 退出本人入口。\n群内只允许本人咨询模式；历史不跨成员共享。",
+-        'search': "联网搜索\n进入咨询后，请求搜索公开资料并附来源，可使用 deepseek_web_search。\n须窗口、人设与主机凭据均就绪；/chat info 查看能力状态。",
+-        'zhihu': "知乎公开查询\n进入咨询后，可请求搜索知乎公开内容或查看热榜。\n仅支持公开搜索与热榜，不提供登录、上传或任意命令；须主机 CLI、版本及凭据就绪。\n/chat info 查看能力状态。",
+-        'render': "渲染与绘图\n进入咨询后，可请求公式图、解答图卡或一元函数图。\n支持 render_latex_formula、render_math_solution_card、plot_function。\n须窗口、人设及渲染依赖就绪；/chat info 查看能力状态。",
+-        'exit': "退出与待进入\n/exit：静默停止本人当前入口的聊天请求和回复；无需 @，不受限频阻挡。\n/chat exit、/session exit 或 /会话 exit 退出本人当前入口；重复退出无副作用。\n历史保留，普通消息不调用模型；/chat 明确重新进入。",
++        'search': "联网搜索\n@机器人或回复机器人，请求搜索公开资料并附来源，可使用 deepseek_web_search。\n须窗口、人设与主机凭据均就绪；/chat info 查看能力状态。",
++        'zhihu': "知乎公开查询\n@机器人或回复机器人，可请求搜索知乎公开内容或查看热榜。\n仅支持公开搜索与热榜，不提供登录、上传或任意命令；须主机 CLI、版本及凭据就绪。\n/chat info 查看能力状态。",
++        'render': "渲染与绘图\n@机器人或回复机器人，可请求公式图、解答图卡或一元函数图。\n支持 render_latex_formula、render_math_solution_card、plot_function。\n须窗口、人设及渲染依赖就绪；/chat info 查看能力状态。",
++        'exit': "退出与停止回复\n/exit：静默停止本人当前入口的聊天请求和回复；无需 @，不受限频阻挡。\n/chat exit、/session exit 或 /会话 exit 退出本人当前入口；重复退出无副作用。\n历史保留，普通群消息保持静默；下次 @机器人或回复机器人消息即可继续，不补发旧回复。",
+         'access': "本人权限\n/access me 显示程序计算的本人身份与允许能力。\n所有身份在群内均只允许本人咨询，不能治理或执行工作任务。",
+     }
+     return topics.get(str(topic).strip().lower(), overview)
+--- a/astrbot_plugin_task_workspace/metadata.yaml
++++ b/astrbot_plugin_task_workspace/metadata.yaml
+@@ -1,7 +1,7 @@
+ name: astrbot_plugin_task_workspace
+ display_name: 任务工作区
+ desc: 以持久会话为工作区、以 SQLite 为状态、以桥协议为执行适配的任务工作区；/task 管理，记忆隔离按能力握手 fail-closed
+-version: v1.4.0-rc.4
++version: v1.4.0-rc.5
+ author: alphabethoney
+ repo: ""
+ support_platforms:
